@@ -26,6 +26,33 @@ if (-not (Test-Path $ytDlpPath)) {
     exit 1
 }
 
+# Determine output directory: -OutputDir parameter, then config.json's
+# outputDirectory, then the "downloads" folder next to this script.
+if ($OutputDir -eq "") {
+    $configPath = Join-Path $PSScriptRoot "config.json"
+    if (Test-Path $configPath) {
+        try {
+            $configDir = (Get-Content $configPath -Raw | ConvertFrom-Json).outputDirectory
+            if ($configDir) { $OutputDir = $configDir }
+        } catch {
+            Write-Host "Warning: Could not read config.json: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+}
+if ($OutputDir -eq "") {
+    $OutputDir = Join-Path $PSScriptRoot "downloads"
+}
+if (-not (Test-Path -LiteralPath $OutputDir)) {
+    try {
+        New-Item -ItemType Directory -Path $OutputDir -Force -ErrorAction Stop | Out-Null
+        Write-Host "Created output directory: $OutputDir" -ForegroundColor Green
+    } catch {
+        Write-Host "ERROR: Failed to create output directory: $OutputDir" -ForegroundColor Red
+        Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
+        exit 1
+    }
+}
+
 $baseArgs = @(
     "--cookies-from-browser", $Browser,
     "--js-runtimes", "node"
@@ -174,10 +201,8 @@ function Invoke-FullDownload {
         "--parse-metadata", "%(release_date,upload_date)s:(?P<meta_date>\d{4})"
     )
 
-    if ($OutputDir -ne "") {
-        $arguments += "-o"
-        $arguments += "$OutputDir\%(title)s [%(id)s].%(ext)s"
-    }
+    $arguments += "-o"
+    $arguments += (Join-Path $OutputDir "%(title)s [%(id)s].%(ext)s")
 
     $arguments += $Url
 
@@ -208,8 +233,7 @@ function Invoke-ChapterDownload {
     $total = $ChapterList.Count
     $trackWidth = [Math]::Max(2, ([string]$total).Length)
 
-    $baseDir = if ($OutputDir -ne "") { $OutputDir } else { (Get-Location).Path }
-    $outTemplate = Join-Path $baseDir ("%(album)s [%(id)s]\%(track_number)0{0}d - %(title)s.%(ext)s" -f $trackWidth)
+    $outTemplate = Join-Path $OutputDir ("%(album)s [%(id)s]\%(track_number)0{0}d - %(title)s.%(ext)s" -f $trackWidth)
 
     $dateSource = if ($Info.release_date) { [string]$Info.release_date } else { [string]$Info.upload_date }
     $year = if ($dateSource.Length -ge 4) { $dateSource.Substring(0, 4) } else { $null }

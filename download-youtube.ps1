@@ -1540,7 +1540,7 @@ $effectiveOutputDir = if ($OutputDirectory -ne "") {
 } elseif ($config.outputDirectory -ne "") {
     $config.outputDirectory
 } else {
-    $PSScriptRoot
+    Join-Path $PSScriptRoot "downloads"
 }
 
 # Validate and create output directory if needed
