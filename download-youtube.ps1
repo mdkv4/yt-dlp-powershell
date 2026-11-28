@@ -1212,13 +1212,17 @@ function Get-CleanedFilename {
     $newName = $newName -replace '[<>:"/\\|?*]', '-'  # Invalid Windows chars -> dash
     $newName = $newName -replace '[\x00-\x1F]', ''    # Control characters -> remove
 
-    # Replace problematic Unicode characters that might cause issues
-    $newName = $newName -replace '｜', '-'  # Full-width vertical bar -> dash (| is invalid in Windows filenames)
-    $newName = $newName -replace '—', '-'  # Em dash -> regular dash
-    $newName = $newName -replace '–', '-'  # En dash -> regular dash
-    $newName = $newName -replace '[''ʻ]', "'"  # Smart quotes -> straight quote
-    $newName = $newName -replace '[""„]', '"'  # Smart double quotes -> straight quote
-    $newName = $newName -replace '…', '...'  # Ellipsis -> three dots
+    # Replace problematic Unicode characters that might cause issues.
+    # NOTE: These run after the invalid-char sanitization above, so every
+    # replacement target MUST itself be a valid Windows filename character.
+    # In particular, curly/full-width double quotes must NOT map to " (U+0022),
+    # which is invalid in Windows filenames and caused rename failures.
+    $newName = $newName -replace '｜', '-'            # Full-width vertical bar -> dash (yt-dlp's substitute for |)
+    $newName = $newName -replace '：', '-'            # Full-width colon -> dash (yt-dlp's substitute for :)
+    $newName = $newName -replace '[—–]', '-'    # Em/en dash -> regular dash
+    $newName = $newName -replace '[‘’‚‛′ʻ]', "'"   # Smart single quotes -> straight single quote
+    $newName = $newName -replace '[“”„‟″＂]', "'"   # Smart/full-width double quotes -> single quote (" is invalid in filenames)
+    $newName = $newName -replace '…', '...'          # Ellipsis -> three dots
 
     # Clean up extra spaces and dashes
     $newName = $newName -replace '\s+', ' '  # Multiple spaces to single
