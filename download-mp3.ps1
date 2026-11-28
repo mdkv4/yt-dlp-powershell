@@ -15,7 +15,15 @@ param(
 
     # Ignore chapters and download the whole audio as a single MP3.
     [Parameter(Mandatory=$false)]
-    [switch]$NoChapters
+    [switch]$NoChapters,
+
+    # Keep yt-dlp's original filenames (title + [video id]) instead of cleaning them.
+    [Parameter(Mandatory=$false)]
+    [switch]$NoCleanFilenames,
+
+    # Don't append the release year to cleaned filenames.
+    [Parameter(Mandatory=$false)]
+    [switch]$NoReleaseYear
 )
 
 $binDir = Join-Path $PSScriptRoot "bin"
@@ -26,18 +34,18 @@ if (-not (Test-Path $ytDlpPath)) {
     exit 1
 }
 
+# Configuration loading and filename cleanup shared with download-youtube.ps1
+. (Join-Path $PSScriptRoot "lib\Common.ps1")
+$config = Get-Configuration -ConfigPath (Join-Path $PSScriptRoot "config.json")
+
+# Filename cleaning options (switches override config), same as download-youtube.ps1
+$shouldCleanFilenames = if ($NoCleanFilenames) { $false } else { [bool]$config.cleanFilenames }
+$shouldAddReleaseYear = if ($NoReleaseYear) { $false } else { [bool]$config.addReleaseYear }
+
 # Determine output directory: -OutputDir parameter, then config.json's
 # outputDirectory, then the "downloads" folder next to this script.
-if ($OutputDir -eq "") {
-    $configPath = Join-Path $PSScriptRoot "config.json"
-    if (Test-Path $configPath) {
-        try {
-            $configDir = (Get-Content $configPath -Raw | ConvertFrom-Json).outputDirectory
-            if ($configDir) { $OutputDir = $configDir }
-        } catch {
-            Write-Host "Warning: Could not read config.json: $($_.Exception.Message)" -ForegroundColor Yellow
-        }
-    }
+if ($OutputDir -eq "" -and $config.outputDirectory) {
+    $OutputDir = $config.outputDirectory
 }
 if ($OutputDir -eq "") {
     $OutputDir = Join-Path $PSScriptRoot "downloads"
@@ -84,6 +92,39 @@ function Format-Timestamp {
         return "{0}:{1:00}:{2:00}" -f [int][Math]::Floor($ts.TotalHours), $ts.Minutes, $ts.Seconds
     }
     return "{0}:{1:00}" -f $ts.Minutes, $ts.Seconds
+}
+
+function Get-YearFromInfo {
+    param($Info)
+    $dateSource = if ($Info.release_date) { [string]$Info.release_date } else { [string]$Info.upload_date }
+    if ($dateSource.Length -ge 4) { return $dateSource.Substring(0, 4) }
+    return $null
+}
+
+function Get-OutputName {
+    <#
+    Applies download-youtube.ps1's filename cleanup (phrase/ID removal, "ft."/"&",
+    invalid-character mapping, title case, release year) to a name without extension.
+    Returns $null if nothing usable is left.
+    #>
+    param([string]$Name, [string]$Year)
+
+    $cleaned = Get-CleanedFilename `
+        -OriginalName "$Name.mp3" `
+        -ReleaseYear $(if ($shouldAddReleaseYear) { $Year } else { $null }) `
+        -PhrasesToRemove $config.phrasesToRemove `
+        -CorrectTitleCase ([bool]$config.correctTitleCase) `
+        -LowercaseWords $config.lowercaseWords
+    # Windows drops trailing dots/spaces from folder names, so strip them here.
+    $cleaned = ([System.IO.Path]::GetFileNameWithoutExtension($cleaned)).TrimEnd('.', ' ')
+    if ($cleaned -eq "") { return $null }
+    return $cleaned
+}
+
+function ConvertTo-LiteralTemplate {
+    # Escapes a literal path for use in a yt-dlp output template.
+    param([string]$Text)
+    return $Text.Replace('%', '%%')
 }
 
 function Get-VideoInfo {
@@ -196,15 +237,22 @@ function Get-ChapterSelection {
 }
 
 function Invoke-FullDownload {
+    param([string]$TempDir)
+
+    # Download into a temp folder first, then rename (like download-youtube.ps1) and move.
+    $downloadDir = Join-Path $TempDir "full"
+    New-Item -ItemType Directory -Path $downloadDir -Force | Out-Null
+
     # Tag the year only (yt-dlp would otherwise write the full YYYYMMDD upload date).
+    # The info JSON next to each MP3 provides the release year for the filename.
     $arguments = $baseArgs + $audioArgs + $tagArgs + @(
-        "--parse-metadata", "%(release_date,upload_date)s:(?P<meta_date>\d{4})"
+        "--parse-metadata", "%(release_date,upload_date)s:(?P<meta_date>\d{4})",
+        "--write-info-json",
+        "--paths", "home:$downloadDir",
+        "--paths", "temp:$downloadDir",
+        "-o", "%(title)s [%(id)s].%(ext)s",
+        $Url
     )
-
-    $arguments += "-o"
-    $arguments += (Join-Path $OutputDir "%(title)s [%(id)s].%(ext)s")
-
-    $arguments += $Url
 
     Write-Host ""
     Write-Host ">> Downloading as MP3 (highest quality)" -ForegroundColor Cyan
@@ -213,7 +261,45 @@ function Invoke-FullDownload {
 
     # Not captured/returned so yt-dlp keeps writing straight to the console (live progress).
     & $ytDlpPath @arguments
-    $script:exitCode = $LASTEXITCODE
+    $ytDlpExit = $LASTEXITCODE
+
+    $files = @(Get-ChildItem -LiteralPath $downloadDir -Filter "*.mp3" -File -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) {
+        Write-Host ""
+        Write-Host "[FAILED] No MP3 file was produced (yt-dlp exit code $ytDlpExit)." -ForegroundColor Red
+        $script:exitCode = 1
+        return
+    }
+
+    Write-Host ""
+    foreach ($file in $files) {
+        $finalName = $file.Name
+        if ($shouldCleanFilenames) {
+            $year = $null
+            $infoPath = Join-Path $downloadDir ($file.BaseName + ".info.json")
+            if (Test-Path -LiteralPath $infoPath) {
+                try {
+                    $fileInfo = [System.IO.File]::ReadAllText($infoPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                    $year = Get-YearFromInfo $fileInfo
+                } catch {
+                    Write-Verbose "Could not read $infoPath : $($_.Exception.Message)"
+                }
+            }
+            $cleaned = Get-OutputName -Name $file.BaseName -Year $year
+            if ($cleaned) { $finalName = "$cleaned.mp3" }
+        }
+
+        try {
+            Move-Item -LiteralPath $file.FullName -Destination (Join-Path $OutputDir $finalName) -Force -ErrorAction Stop
+            Write-Host "Saved: " -ForegroundColor Green -NoNewline
+            Write-Host $finalName -ForegroundColor White
+        } catch {
+            Write-Host "Failed to move $($file.Name): $($_.Exception.Message)" -ForegroundColor Red
+            $ytDlpExit = 1
+        }
+    }
+    Write-Host "Saved under: $OutputDir" -ForegroundColor Green
+    $script:exitCode = $ytDlpExit
 }
 
 function Invoke-ChapterDownload {
@@ -233,10 +319,17 @@ function Invoke-ChapterDownload {
     $total = $ChapterList.Count
     $trackWidth = [Math]::Max(2, ([string]$total).Length)
 
-    $outTemplate = Join-Path $OutputDir ("%(album)s [%(id)s]\%(track_number)0{0}d - %(title)s.%(ext)s" -f $trackWidth)
+    $year = Get-YearFromInfo $Info
 
-    $dateSource = if ($Info.release_date) { [string]$Info.release_date } else { [string]$Info.upload_date }
-    $year = if ($dateSource.Length -ge 4) { $dateSource.Substring(0, 4) } else { $null }
+    # Folder named like download-youtube.ps1 names the video file ("Artist - Title (YEAR)");
+    # tracks are "NN - Chapter Title" with the same cleanup, minus the year.
+    $folderName = if ($shouldCleanFilenames) { Get-OutputName -Name $videoTitle -Year $year } else { $null }
+    if ($folderName) {
+        $baseDir = Join-Path $OutputDir $folderName
+    } else {
+        $baseDir = $null
+        $outTemplate = Join-Path $OutputDir ("%(album)s [%(id)s]\%(track_number)0{0}d - %(title)s.%(ext)s" -f $trackWidth)
+    }
 
     # Fields used by the output template.
     $Info | Add-Member -NotePropertyName album -NotePropertyValue $videoTitle -Force
@@ -272,6 +365,13 @@ function Invoke-ChapterDownload {
         $json = $Info | ConvertTo-Json -Depth 100 -Compress
         [System.IO.File]::WriteAllText($chapterJson, $json, $utf8NoBom)
 
+        if ($baseDir) {
+            $trackTitle = Get-OutputName -Name ([string]$ch.title) -Year $null
+            if (-not $trackTitle) { $trackTitle = "Chapter $num" }
+            $fileName = "{0} - {1}" -f ([string]$num).PadLeft($trackWidth, '0'), $trackTitle
+            $outTemplate = (ConvertTo-LiteralTemplate (Join-Path $baseDir $fileName)) + ".%(ext)s"
+        }
+
         $start = ([double]$ch.start_time).ToString($invariant)
         $end = ([double]$ch.end_time).ToString($invariant)
 
@@ -297,7 +397,7 @@ function Invoke-ChapterDownload {
         return
     }
 
-    Write-Host "Done. Saved under: $baseDir" -ForegroundColor Green
+    Write-Host "Done. Saved under: $(if ($baseDir) { $baseDir } else { $OutputDir })" -ForegroundColor Green
     $script:exitCode = 0
 }
 
@@ -309,15 +409,15 @@ if ($OutputDir -ne "" -and -not (Test-Path $OutputDir)) {
     New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 }
 
-if ($NoChapters) {
-    Invoke-FullDownload
-    exit $script:exitCode
-}
-
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ytdlp-mp3-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
 try {
+    if ($NoChapters) {
+        Invoke-FullDownload -TempDir $tempDir
+        exit $script:exitCode
+    }
+
     $info = Get-VideoInfo -TempDir $tempDir
     $chapterList = @()
     if ($info -and $info._type -ne "playlist") {
@@ -339,7 +439,7 @@ try {
         } else {
             Write-Host "No chapters found; downloading the whole audio." -ForegroundColor DarkGray
         }
-        Invoke-FullDownload
+        Invoke-FullDownload -TempDir $tempDir
         exit $script:exitCode
     }
 
@@ -351,7 +451,7 @@ try {
     if ($null -eq $selection) {
         Write-Host "Cancelled." -ForegroundColor Yellow
     } elseif ($selection -is [string] -and $selection -eq "full") {
-        Invoke-FullDownload
+        Invoke-FullDownload -TempDir $tempDir
     } else {
         Invoke-ChapterDownload -Info $info -ChapterList $chapterList -Selection $selection -TempDir $tempDir
     }
