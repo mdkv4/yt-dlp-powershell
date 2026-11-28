@@ -1610,6 +1610,10 @@ if ($config.embedSubtitles) {
     $arguments += "--sub-langs"
     $arguments += $config.subtitleLanguages
     $arguments += "--embed-subs"
+    # yt-dlp aborts the whole download when a subtitle fails (e.g. HTTP 429) unless
+    # errors are ignored. A real download failure is still caught below, because no
+    # output file is produced.
+    $arguments += "--ignore-errors"
 }
 
 # Add metadata option if enabled
@@ -1657,84 +1661,89 @@ try {
     # Execute yt-dlp with real-time output (no buffering)
     $process = Start-Process -FilePath $ytDlpPath -ArgumentList $arguments -NoNewWindow -Wait -PassThru
 
-    # Check exit code
-    if ($process.ExitCode -ne 0) {
+    # Find video files in the temp directory (use configured output format)
+    $videoFiles = Get-ChildItem -Path $tempDir -Filter "*.$effectiveOutputFormat" -ErrorAction SilentlyContinue
+
+    # Fail if nothing was produced; exit inside try still runs the finally cleanup
+    if (-not $videoFiles) {
         Write-Host ""
-        Write-Host "Warning: yt-dlp exited with code $($process.ExitCode)" -ForegroundColor Yellow
+        if ($process.ExitCode -ne 0) {
+            Write-Host "[FAILED] yt-dlp exited with code $($process.ExitCode) and no $($effectiveOutputFormat.ToUpper()) file was produced." -ForegroundColor Red
+        } else {
+            Write-Host "[FAILED] No $($effectiveOutputFormat.ToUpper()) file was produced." -ForegroundColor Red
+        }
+        exit 1
     }
 
-# Show completion message
-Write-Host ""
-Write-Host "[OK] Download Complete" -ForegroundColor Green
+    # Show completion message (yt-dlp can exit non-zero yet produce a file, e.g. with --ignore-errors)
+    Write-Host ""
+    if ($process.ExitCode -ne 0) {
+        Write-Host "[OK] Download complete with errors (yt-dlp exit code $($process.ExitCode))" -ForegroundColor Yellow
+    } else {
+        Write-Host "[OK] Download Complete" -ForegroundColor Green
+    }
 
 # Process and move the final MKV file
 Write-Host ""
 Write-Host ">> Processing Final File" -ForegroundColor Cyan
 
-# Find video files in the temp directory (use configured output format)
-$videoFiles = Get-ChildItem -Path $tempDir -Filter "*.$effectiveOutputFormat" -ErrorAction SilentlyContinue
-
-if ($videoFiles) {
-    foreach ($file in $videoFiles) {
-        $originalName = $file.Name
-        
-        # Apply filename cleaning if enabled
-        if ($shouldCleanFilenames) {
-            $yearToAdd = if ($shouldAddReleaseYear) { $releaseYear } else { $null }
-            $cleanedName = Get-CleanedFilename `
-                -OriginalName $originalName `
-                -ReleaseYear $yearToAdd `
-                -PhrasesToRemove $config.phrasesToRemove `
-                -CorrectTitleCase $config.correctTitleCase `
-                -LowercaseWords $config.lowercaseWords
-        } else {
-            $cleanedName = $originalName
-        }
-
-        # Rename in temp directory if needed
-        $currentFilePath = $file.FullName
-        $finalFileName = $originalName
-
-        if ($cleanedName -ne $originalName) {
-            $renamedPath = Join-Path $file.Directory.FullName $cleanedName
-            try {
-                Rename-Item -LiteralPath $currentFilePath -NewName $cleanedName -ErrorAction Stop
-                Write-Host "Renamed: " -ForegroundColor Green -NoNewline
-                Write-Host "$originalName" -ForegroundColor Gray
-                Write-Host "      -> " -ForegroundColor DarkGray -NoNewline
-                Write-Host "$cleanedName" -ForegroundColor White
-                $currentFilePath = $renamedPath
-                $finalFileName = $cleanedName
-            } catch {
-                Write-Host "Failed to rename: " -ForegroundColor Red -NoNewline
-                Write-Host "$originalName" -ForegroundColor Gray
-                Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
-                # Keep using original path if rename failed
-            }
-        } else {
-            Write-Host "No rename needed: " -ForegroundColor Cyan -NoNewline
-            Write-Host "$originalName" -ForegroundColor White
-        }
-
-        # Move to output directory
-        $destPath = Join-Path $effectiveOutputDir $finalFileName
-        try {
-            if (Test-Path -LiteralPath $currentFilePath) {
-                Move-Item -LiteralPath $currentFilePath -Destination $destPath -Force -ErrorAction Stop
-                Write-Host "Moved to: " -ForegroundColor Green -NoNewline
-                Write-Host "$effectiveOutputDir" -ForegroundColor White
-            } else {
-                Write-Host "Failed to move file: " -ForegroundColor Red -NoNewline
-                Write-Host "File not found at path: $currentFilePath" -ForegroundColor Gray
-            }
-        } catch {
-            Write-Host "Failed to move file: " -ForegroundColor Red -NoNewline
-            Write-Host "$finalFileName" -ForegroundColor Gray
-            Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
-        }
+foreach ($file in $videoFiles) {
+    $originalName = $file.Name
+    
+    # Apply filename cleaning if enabled
+    if ($shouldCleanFilenames) {
+        $yearToAdd = if ($shouldAddReleaseYear) { $releaseYear } else { $null }
+        $cleanedName = Get-CleanedFilename `
+            -OriginalName $originalName `
+            -ReleaseYear $yearToAdd `
+            -PhrasesToRemove $config.phrasesToRemove `
+            -CorrectTitleCase $config.correctTitleCase `
+            -LowercaseWords $config.lowercaseWords
+    } else {
+        $cleanedName = $originalName
     }
-} else {
-    Write-Host "No $($effectiveOutputFormat.ToUpper()) files found in temp directory." -ForegroundColor Yellow
+
+    # Rename in temp directory if needed
+    $currentFilePath = $file.FullName
+    $finalFileName = $originalName
+
+    if ($cleanedName -ne $originalName) {
+        $renamedPath = Join-Path $file.Directory.FullName $cleanedName
+        try {
+            Rename-Item -LiteralPath $currentFilePath -NewName $cleanedName -ErrorAction Stop
+            Write-Host "Renamed: " -ForegroundColor Green -NoNewline
+            Write-Host "$originalName" -ForegroundColor Gray
+            Write-Host "      -> " -ForegroundColor DarkGray -NoNewline
+            Write-Host "$cleanedName" -ForegroundColor White
+            $currentFilePath = $renamedPath
+            $finalFileName = $cleanedName
+        } catch {
+            Write-Host "Failed to rename: " -ForegroundColor Red -NoNewline
+            Write-Host "$originalName" -ForegroundColor Gray
+            Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
+            # Keep using original path if rename failed
+        }
+    } else {
+        Write-Host "No rename needed: " -ForegroundColor Cyan -NoNewline
+        Write-Host "$originalName" -ForegroundColor White
+    }
+
+    # Move to output directory
+    $destPath = Join-Path $effectiveOutputDir $finalFileName
+    try {
+        if (Test-Path -LiteralPath $currentFilePath) {
+            Move-Item -LiteralPath $currentFilePath -Destination $destPath -Force -ErrorAction Stop
+            Write-Host "Moved to: " -ForegroundColor Green -NoNewline
+            Write-Host "$effectiveOutputDir" -ForegroundColor White
+        } else {
+            Write-Host "Failed to move file: " -ForegroundColor Red -NoNewline
+            Write-Host "File not found at path: $currentFilePath" -ForegroundColor Gray
+        }
+    } catch {
+        Write-Host "Failed to move file: " -ForegroundColor Red -NoNewline
+        Write-Host "$finalFileName" -ForegroundColor Gray
+        Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
+    }
 }
 } finally {
     # Clean up temporary directory (this removes VTT files and all other temp files)
